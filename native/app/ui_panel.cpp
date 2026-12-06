@@ -55,6 +55,28 @@ void rounded_rect(cairo_t* cr, double x, double y, double w, double h, double r)
     cairo_close_path(cr);
 }
 
+std::string make_valid_utf8(const std::string& s) {
+    if (s.empty()) return s;
+    gchar* valid = g_utf8_make_valid(s.data(), static_cast<gssize>(s.size()));
+    std::string out = valid ? valid : "";
+    g_free(valid);
+    return out;
+}
+
+std::string truncate_utf8_bytes(const std::string& s, size_t max_bytes, const char* suffix = "") {
+    std::string clean = make_valid_utf8(s);
+    if (clean.size() <= max_bytes) return clean;
+    const char* p = clean.c_str();
+    const char* end = p + max_bytes;
+    const char* cur = p;
+    while (cur < end) {
+        const char* next = g_utf8_next_char(cur);
+        if (next > end) break;
+        cur = next;
+    }
+    return clean.substr(0, static_cast<size_t>(cur - p)) + (suffix ? suffix : "");
+}
+
 std::string format_bytes(size_t b) {
     char buf[32];
     if (b < 1024) {
@@ -1917,7 +1939,7 @@ GtkWidget* MainPanel::build_settings_page() {
                     set_class(self->btn_test_, "ok", true);
                     set_class(self->btn_test_, "accent", false);
                 } else {
-                    std::string err = r.error.substr(0, 64);
+                    std::string err = truncate_utf8_bytes(r.error, 64, "…");
                     gtk_label_set_text(GTK_LABEL(self->test_msg_lbl_), err.c_str());
                     set_class(self->test_msg_lbl_, "tx-err", true);
                 }
@@ -2481,13 +2503,13 @@ void MainPanel::populate_clipboard_list() {
                         ? fs::path(item.source_path).filename().string()
                         : item.image;
         } else {
-            title = item.text;
+            title = make_valid_utf8(item.text);
             for (char& ch : title) {
                 if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
             }
-            if (title.size() > 180) title = title.substr(0, 180) + "…";
+            title = truncate_utf8_bytes(title, 180, "…");
         }
-        GtkWidget* tlbl = make_label(title.c_str(), "rec-text");
+        GtkWidget* tlbl = make_label(make_valid_utf8(title).c_str(), "rec-text");
         gtk_label_set_ellipsize(GTK_LABEL(tlbl), PANGO_ELLIPSIZE_END);
         gtk_box_pack_start(GTK_BOX(col), tlbl, FALSE, FALSE, 0);
 

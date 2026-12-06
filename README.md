@@ -32,7 +32,7 @@
   - 剪贴板历史在 Wayland 上走 `ext_data_control_manager_v1` 事件通知（X11 走 `GtkClipboard::owner-change`），彻底消除 1.5 秒一次的 PNG 编码与轮询
 - **零复制悬浮窗**：`gtk-layer-shell` + Cairo + Pango 进程内直接绘制，无需 Chromium 离屏合成与跨进程位图拷贝
 - **进程内 D-Bus 注入**：直接通过 `GDBus` 调用 Fcitx5 插件 `org.voiceinput.MimoASR1`，无需每次录音 fork `bridge-client` 子进程
-- **磁盘占用 < 1 MB**：单 ELF 可执行文件约 720 KB，无需 259 MB 的 `node_modules` / Chromium 运行时
+- **磁盘占用 < 1 MB**：单 ELF 可执行文件约 860 KB，无需 259 MB 的 `node_modules` / Chromium 运行时
 
 ## 特性
 
@@ -112,6 +112,21 @@ native/fcitx-bridge.cpp  Fcitx5 插件（ReplaceExisting + AllowReplacement）
 scripts/build-native.sh  原生编译脚本
 tests/                   单元测试、Xvfb 隔离测试与内存/CPU 基准
 ```
+
+## 更新日志
+
+### 2026-12-06（稳定性与编码修复）
+- **修复 Wayland 回退复制触发闪退（SIGSEGV）**：修复 [native/app/clipboard.cpp](native/app/clipboard.cpp) 中 `ext_data_control_device_v1::primary_selection` 释放 `offer` 后未清理 `pending_offer_` 的问题，避免无输入焦点或外部复制触发下一个 `data_offer` 时发生 `wl_proxy_marshal_flags` 悬空解引用崩溃；同时改用 `application/x-mimo-self` 识别自身选区，并将大载荷 `src_send` 改为异步非阻塞写入。
+- **修复多字节 UTF-8 截断告警**：统一在 [ui_panel.cpp](native/app/ui_panel.cpp)、[overlay.cpp](native/app/overlay.cpp) 与 [main.cpp](native/app/main.cpp) 改用 `g_utf8_make_valid` 与按字符边界截断，消除长中文剪贴板条目的 `Invalid UTF-8 string passed to pango_layout_set_text()` 警告。
+- **补充 Wayland 回归测试**：在 [tests/test_core.cpp](tests/test_core.cpp) 与 [tests/run_all.sh](tests/run_all.sh) 增加真实 `wayland-1` 环境下 `primary_selection` 切换与 `copy_text()` 回读测试。
+
+### 2026-12-06（原生 C++20 / GTK3 重构）
+- 彻底移除 Electron / Chromium / Node.js，重写为纯原生 C++20 + GTK3 + `gtk-layer-shell` + Cairo/Pango + `libcurl` + `libudev` + `GDBus`。
+- 采用 `daemon + --panel` 按需双进程拆分，空闲后台内存由 258 MB PSS（峰值 1.2 GB）降至 **8.5–9.8 MB PSS**，关闭面板即 100% 释放 GUI 缓存，空闲 CPU **0.00%**。
+- 全局热键改 `epoll` + `libudev` netlink 事件驱动，剪贴板历史改 Wayland `ext-data-control-v1` / X11 `owner-change` 并并入主页（文本 20 MB / 图片 3 天滚动淘汰），悬浮窗与 Fcitx5 桥接均改为进程内直连。
+
+### 2026-11（初版迭代）
+- 新增 Fcitx5 插件桥接输入（`fcitx-bridge`）、`layer-shell` 流式悬浮窗与光标、剪贴板历史、叉叉退到后台与开机自启支持。
 
 ## License
 

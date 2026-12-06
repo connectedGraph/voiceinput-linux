@@ -25,6 +25,28 @@ void rounded_rect(cairo_t* cr, double x, double y, double w, double h, double r)
     cairo_close_path(cr);
 }
 
+std::string make_valid_utf8(const std::string& s) {
+    if (s.empty()) return s;
+    gchar* valid = g_utf8_make_valid(s.data(), static_cast<gssize>(s.size()));
+    std::string out = valid ? valid : "";
+    g_free(valid);
+    return out;
+}
+
+std::string truncate_utf8_bytes(const std::string& s, size_t max_bytes, const char* suffix = "…") {
+    std::string clean = make_valid_utf8(s);
+    if (clean.size() <= max_bytes) return clean;
+    const char* p = clean.c_str();
+    const char* end = p + max_bytes;
+    const char* cur = p;
+    while (cur < end) {
+        const char* next = g_utf8_next_char(cur);
+        if (next > end) break;
+        cur = next;
+    }
+    return clean.substr(0, static_cast<size_t>(cur - p)) + (suffix ? suffix : "");
+}
+
 std::string format_hud_error(const AppState& st, bool en) {
     if (st.copied_fallback) {
         return en ? "Insertion failed. Copied; paste manually." : "未能注入，已复制，请手动粘贴";
@@ -35,8 +57,7 @@ std::string format_hud_error(const AppState& st, bool en) {
     if (e == "FOCUS_CHANGED") return en ? "Focus changed. Result saved." : "焦点已改变，结果已保留";
     if (e == "NO_INPUT_FOCUS") return en ? "No input focus. Result saved." : "没有可用输入焦点，结果已保留";
     if (e == "INPUT_BRIDGE_UNAVAILABLE") return en ? "Input bridge unavailable. Result saved." : "输入法桥接未运行，结果已保留";
-    if (e.size() > 70) return e.substr(0, 70);
-    return e;
+    return truncate_utf8_bytes(e, 70, "…");
 }
 
 } // namespace

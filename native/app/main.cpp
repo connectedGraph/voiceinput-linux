@@ -172,7 +172,12 @@ int run_cli(int argc, char** argv, mimo::ConfigStore& cfg_store) {
         abs_file,
         [&](const std::string&, const std::string& full) {
             if (!json_out) {
-                std::string tail = full.size() > 70 ? full.substr(full.size() - 70) : full;
+                std::string tail = full;
+                if (tail.size() > 70) {
+                    const char* p = tail.c_str() + (tail.size() - 70);
+                    while (*p && (static_cast<unsigned char>(*p) & 0xC0) == 0x80) ++p;
+                    tail = std::string(p);
+                }
                 std::cerr << "\r" << tail << std::flush;
             }
         });

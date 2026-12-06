@@ -91,15 +91,16 @@ private:
     struct ext_data_control_source_v1* own_source_ = nullptr;
     std::vector<uint8_t> own_data_;
     std::string own_mime_;
-    bool ignore_next_own_selection_ = false;
 
     // X11 fallback owner-change handler id
     gulong x11_signal_id_ = 0;
     bool started_ = false;
 
-    // Async pipe transfer state for current Wayland selection
+    // Async pipe transfer state for current Wayland selection and outgoing writes
     struct CaptureJob;
+    struct SendJob;
     std::shared_ptr<CaptureJob> current_job_;
+    std::vector<std::shared_ptr<SendJob>> send_jobs_;
 
     void load_index();
     void save_index();

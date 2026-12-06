@@ -151,6 +151,22 @@ struct ClipboardStore::CaptureJob {
     ~CaptureJob() { cancel(); }
 };
 
+struct ClipboardStore::SendJob {
+    ClipboardStore* store = nullptr;
+    std::vector<uint8_t> data;
+    size_t off = 0;
+    int fd = -1;
+    guint io_id = 0;
+    guint timeout_id = 0;
+
+    void cancel() {
+        if (io_id) { g_source_remove(io_id); io_id = 0; }
+        if (timeout_id) { g_source_remove(timeout_id); timeout_id = 0; }
+        if (fd >= 0) { ::close(fd); fd = -1; }
+    }
+    ~SendJob() { cancel(); }
+};
+
 struct WlBridge {
     static void reg_global(void* data, struct wl_registry* reg, uint32_t name, const char* iface, uint32_t ver) {
         auto* s = static_cast<ClipboardStore*>(data);
@@ -164,20 +180,20 @@ struct WlBridge {
     }
     static void reg_remove(void*, struct wl_registry*, uint32_t) {}
 
-    static void offer_mime(void* data, struct ext_data_control_offer_v1*, const char* mime) {
+    static void offer_mime(void* data, struct ext_data_control_offer_v1* offer, const char* mime) {
         auto* s = static_cast<ClipboardStore*>(data);
-        if (mime) s->pending_mimes_.emplace_back(mime);
+        if (mime && offer == s->pending_offer_) s->pending_mimes_.emplace_back(mime);
     }
 
     static void dev_data_offer(void* data, struct ext_data_control_device_v1*, struct ext_data_control_offer_v1* id) {
         auto* s = static_cast<ClipboardStore*>(data);
-        if (s->pending_offer_ && s->pending_offer_ != s->active_offer_) {
+        if (s->pending_offer_ && s->pending_offer_ != s->active_offer_ && s->pending_offer_ != id) {
             ext_data_control_offer_v1_destroy(s->pending_offer_);
         }
         s->pending_offer_ = id;
         s->pending_mimes_.clear();
         static const struct ext_data_control_offer_v1_listener offer_listener = { offer_mime };
-        ext_data_control_offer_v1_add_listener(id, &offer_listener, s);
+        if (id) ext_data_control_offer_v1_add_listener(id, &offer_listener, s);
     }
 
     static void dev_selection(void* data, struct ext_data_control_device_v1*, struct ext_data_control_offer_v1* id) {
@@ -186,12 +202,22 @@ struct WlBridge {
         if (id && id == s->pending_offer_) {
             mimes = std::move(s->pending_mimes_);
             s->pending_offer_ = nullptr;
+        } else if (s->pending_offer_ && s->pending_offer_ != s->active_offer_ && s->pending_offer_ != id) {
+            ext_data_control_offer_v1_destroy(s->pending_offer_);
+            s->pending_offer_ = nullptr;
+            s->pending_mimes_.clear();
         }
         if (s->active_offer_ && s->active_offer_ != id) {
             ext_data_control_offer_v1_destroy(s->active_offer_);
         }
         s->active_offer_ = id;
-        if (!id) return;
+        if (!id) {
+            if (s->current_job_) {
+                s->current_job_->cancel();
+                s->current_job_.reset();
+            }
+            return;
+        }
         s->handle_wayland_selection(id, std::move(mimes));
     }
 
@@ -200,24 +226,88 @@ struct WlBridge {
         s->teardown_wayland();
     }
 
-    static void dev_primary_selection(void*, struct ext_data_control_device_v1*, struct ext_data_control_offer_v1* id) {
-        // Ignore primary selection; destroy unused offer if not active.
-        if (id) ext_data_control_offer_v1_destroy(id);
+    static void dev_primary_selection(void* data, struct ext_data_control_device_v1*, struct ext_data_control_offer_v1* id) {
+        // Ignore primary selection; clear pending_offer_ before destroying id so data_offer never hits a freed proxy.
+        auto* s = static_cast<ClipboardStore*>(data);
+        if (id && id == s->pending_offer_) {
+            s->pending_offer_ = nullptr;
+            s->pending_mimes_.clear();
+        } else if (s->pending_offer_ && s->pending_offer_ != s->active_offer_ && s->pending_offer_ != id) {
+            ext_data_control_offer_v1_destroy(s->pending_offer_);
+            s->pending_offer_ = nullptr;
+            s->pending_mimes_.clear();
+        }
+        if (id && id != s->active_offer_) {
+            ext_data_control_offer_v1_destroy(id);
+        }
     }
 
-    static void src_send(void* data, struct ext_data_control_source_v1* src, const char*, int32_t fd) {
+    static gboolean on_send_io(gint fd, GIOCondition cond, gpointer user_data) {
+        auto* raw = static_cast<ClipboardStore::SendJob*>(user_data);
+        ClipboardStore* s = raw->store;
+        auto finish = [&]() -> gboolean {
+            raw->io_id = 0;
+            raw->cancel();
+            if (s) {
+                auto& v = s->send_jobs_;
+                v.erase(std::remove_if(v.begin(), v.end(), [raw](const auto& sp) { return sp.get() == raw; }), v.end());
+            }
+            return G_SOURCE_REMOVE;
+        };
+        if (cond & (G_IO_ERR | G_IO_HUP)) return finish();
+        while (raw->off < raw->data.size()) {
+            ssize_t w = ::write(fd, raw->data.data() + raw->off, raw->data.size() - raw->off);
+            if (w > 0) raw->off += static_cast<size_t>(w);
+            else if (w < 0 && errno == EINTR) continue;
+            else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return G_SOURCE_CONTINUE;
+            else break;
+        }
+        return finish();
+    }
+
+    static gboolean on_send_timeout(gpointer user_data) {
+        auto* raw = static_cast<ClipboardStore::SendJob*>(user_data);
+        raw->timeout_id = 0;
+        ClipboardStore* s = raw->store;
+        raw->cancel();
+        if (s) {
+            auto& v = s->send_jobs_;
+            v.erase(std::remove_if(v.begin(), v.end(), [raw](const auto& sp) { return sp.get() == raw; }), v.end());
+        }
+        return G_SOURCE_REMOVE;
+    }
+
+    static void src_send(void* data, struct ext_data_control_source_v1* src, const char* mime, int32_t fd) {
         auto* s = static_cast<ClipboardStore*>(data);
-        if (s->own_source_ == src && !s->own_data_.empty()) {
-            size_t off = 0;
-            const uint8_t* ptr = s->own_data_.data();
-            size_t total = s->own_data_.size();
-            while (off < total) {
-                ssize_t w = ::write(fd, ptr + off, total - off);
-                if (w > 0) off += static_cast<size_t>(w);
-                else if (w < 0 && errno == EINTR) continue;
-                else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    ::usleep(1000);
-                } else break;
+        if (mime && std::strcmp(mime, "application/x-mimo-self") == 0) {
+            ::close(fd);
+            return;
+        }
+        if (s->own_source_ != src || s->own_data_.empty()) {
+            ::close(fd);
+            return;
+        }
+        int flags = ::fcntl(fd, F_GETFL);
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK | O_CLOEXEC);
+
+        size_t off = 0;
+        const uint8_t* ptr = s->own_data_.data();
+        size_t total = s->own_data_.size();
+        while (off < total) {
+            ssize_t w = ::write(fd, ptr + off, total - off);
+            if (w > 0) off += static_cast<size_t>(w);
+            else if (w < 0 && errno == EINTR) continue;
+            else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                auto job = std::make_shared<ClipboardStore::SendJob>();
+                job->store = s;
+                job->data.assign(ptr + off, ptr + total);
+                job->fd = fd;
+                job->io_id = g_unix_fd_add(fd, static_cast<GIOCondition>(G_IO_OUT | G_IO_ERR | G_IO_HUP), on_send_io, job.get());
+                job->timeout_id = g_timeout_add(4000, on_send_timeout, job.get());
+                s->send_jobs_.push_back(std::move(job));
+                return;
+            } else {
+                break;
             }
         }
         ::close(fd);
@@ -451,6 +541,8 @@ void ClipboardStore::stop() {
         current_job_->cancel();
         current_job_.reset();
     }
+    for (auto& sj : send_jobs_) sj->cancel();
+    send_jobs_.clear();
     teardown_wayland();
     if (x11_signal_id_) {
         GtkClipboard* cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
@@ -488,7 +580,11 @@ bool ClipboardStore::init_wayland() {
 
 void ClipboardStore::teardown_wayland() {
     if (wl_source_id_) { g_source_remove(wl_source_id_); wl_source_id_ = 0; }
-    if (pending_offer_) { ext_data_control_offer_v1_destroy(pending_offer_); pending_offer_ = nullptr; }
+    if (pending_offer_) {
+        if (pending_offer_ != active_offer_) ext_data_control_offer_v1_destroy(pending_offer_);
+        pending_offer_ = nullptr;
+    }
+    pending_mimes_.clear();
     if (active_offer_) { ext_data_control_offer_v1_destroy(active_offer_); active_offer_ = nullptr; }
     if (own_source_) { ext_data_control_source_v1_destroy(own_source_); own_source_ = nullptr; }
     if (dev_) { ext_data_control_device_v1_destroy(dev_); dev_ = nullptr; }
@@ -501,24 +597,25 @@ void ClipboardStore::teardown_wayland() {
 
 gboolean ClipboardStore::on_wl_fd(gint /*fd*/, GIOCondition cond, gpointer user_data) {
     auto* self = static_cast<ClipboardStore*>(user_data);
-    if (!self->wl_dpy_) return G_SOURCE_REMOVE;
+    if (!self->wl_dpy_) {
+        self->wl_source_id_ = 0;
+        return G_SOURCE_REMOVE;
+    }
     if (cond & (G_IO_ERR | G_IO_HUP)) {
+        self->wl_source_id_ = 0;
         self->teardown_wayland();
         return G_SOURCE_REMOVE;
     }
     if (wl_display_dispatch(self->wl_dpy_) < 0) {
+        self->wl_source_id_ = 0;
         self->teardown_wayland();
         return G_SOURCE_REMOVE;
     }
-    wl_display_flush(self->wl_dpy_);
+    if (self->wl_dpy_) wl_display_flush(self->wl_dpy_);
     return G_SOURCE_CONTINUE;
 }
 
 void ClipboardStore::handle_wayland_selection(struct ext_data_control_offer_v1* offer, std::vector<std::string> mimes) {
-    if (ignore_next_own_selection_) {
-        ignore_next_own_selection_ = false;
-        return;
-    }
     if (current_job_) {
         current_job_->cancel();
         current_job_.reset();
@@ -526,6 +623,9 @@ void ClipboardStore::handle_wayland_selection(struct ext_data_control_offer_v1* 
     auto has_mime = [&](const char* m) {
         return std::find(mimes.begin(), mimes.end(), m) != mimes.end();
     };
+    if (has_mime("application/x-mimo-self")) {
+        return;
+    }
 
     auto job = std::make_shared<CaptureJob>();
     job->store = this;
@@ -674,7 +774,7 @@ void ClipboardStore::set_wayland_selection(const std::vector<std::string>& mimes
     for (const auto& m : mimes) {
         ext_data_control_source_v1_offer(own_source_, m.c_str());
     }
-    ignore_next_own_selection_ = true;
+    ext_data_control_source_v1_offer(own_source_, "application/x-mimo-self");
     ext_data_control_device_v1_set_selection(dev_, own_source_);
     wl_display_flush(wl_dpy_);
 }

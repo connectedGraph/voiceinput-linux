@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <unistd.h>
@@ -190,16 +191,94 @@ void test_clipboard_x11(const std::string& tmp) {
     std::cout << "PASS: clipboard Unicode, image, rolling 20MB quota, 3-day image expiry, and clear\n";
 }
 
+void test_clipboard_wayland_if_available(const std::string& tmp) {
+    const char* wd = std::getenv("WAYLAND_DISPLAY");
+    const char* xdg_rt = std::getenv("XDG_RUNTIME_DIR");
+    if (!wd || !*wd || !xdg_rt || !fs::exists(std::string(xdg_rt) + "/" + wd)) {
+        return;
+    }
+    auto pump_ms = [](int ms) {
+        gint64 end = g_get_monotonic_time() + ms * 1000LL;
+        while (g_get_monotonic_time() < end) {
+            while (gtk_events_pending()) gtk_main_iteration();
+            g_usleep(4000);
+        }
+    };
+    auto run_async = [&](const std::string& cmd) -> std::string {
+        auto fut = std::async(std::launch::async, [cmd]() -> std::string {
+            FILE* fp = ::popen(cmd.c_str(), "r");
+            if (!fp) return {};
+            char buf[4096];
+            std::string out;
+            while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) out.append(buf, n);
+            ::pclose(fp);
+            return out;
+        });
+        gint64 end = g_get_monotonic_time() + 2000000LL;
+        while (g_get_monotonic_time() < end) {
+            if (fut.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) return fut.get();
+            while (gtk_events_pending()) gtk_main_iteration();
+            g_usleep(4000);
+        }
+        return {};
+    };
+
+    // Preserve previous Wayland clipboard content if wl-paste exists
+    std::string prev = run_async("command -v wl-paste >/dev/null && wl-paste --no-newline 2>/dev/null || true");
+
+    ::setenv("XDG_CONFIG_HOME", (tmp + "/wlcfg").c_str(), 1);
+    ::setenv("XDG_CACHE_HOME", (tmp + "/wlcache").c_str(), 1);
+    mimo::ClipboardStore wl_store(tmp + "/wlcfg/mimo-asr");
+    wl_store.start();
+    pump_ms(120);
+
+    // Regression: compositor primary_selection offer followed by set_selection must not UAF pending_offer_
+    if (std::system("command -v wl-copy >/dev/null 2>&1") == 0) {
+        run_async("wl-copy --primary 'reg-primary-1'");
+        pump_ms(100);
+        assert(wl_store.copy_text("Wayland回退复制回归1"));
+        pump_ms(100);
+        if (std::system("command -v wl-paste >/dev/null 2>&1") == 0) {
+            assert(run_async("wl-paste --no-newline") == "Wayland回退复制回归1");
+        }
+        run_async("wl-copy --primary 'reg-primary-2'");
+        pump_ms(100);
+        assert(wl_store.copy_text("Wayland回退复制回归2"));
+        pump_ms(100);
+        if (std::system("command -v wl-paste >/dev/null 2>&1") == 0) {
+            assert(run_async("wl-paste --no-newline") == "Wayland回退复制回归2");
+        }
+    }
+    wl_store.stop();
+
+    if (!prev.empty()) {
+        std::string tmpf = tmp + "/prev_clip.txt";
+        {
+            std::ofstream pf(tmpf, std::ios::binary);
+            pf.write(prev.data(), static_cast<std::streamsize>(prev.size()));
+        }
+        std::string restore_cmd = "wl-copy < '" + tmpf + "'";
+        int rc = std::system(restore_cmd.c_str());
+        (void)rc;
+    }
+    std::cout << "PASS: Wayland ext-data-control primary_selection + copy_text regression\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     gtk_init(&argc, &argv);
     std::string tmp = make_temp_dir("mimo-core-test");
-    test_config(tmp);
-    test_recorder_wav_and_rms();
-    test_asr_helpers();
-    test_evdev_keymap();
-    test_clipboard_x11(tmp);
+    bool wayland_only = (argc > 1 && std::string(argv[1]) == "--wayland-only");
+    if (wayland_only) {
+        test_clipboard_wayland_if_available(tmp);
+    } else {
+        test_config(tmp);
+        test_recorder_wav_and_rms();
+        test_asr_helpers();
+        test_evdev_keymap();
+        test_clipboard_x11(tmp);
+    }
     std::error_code ec;
     fs::remove_all(tmp, ec);
     return 0;

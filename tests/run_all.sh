@@ -15,5 +15,8 @@ c++ -std=c++20 -O2 -Wall -Wextra -DMIMO_DEFAULT_PROJECT_DIR="\"$DIR\"" \
   -lm -o "$BUILD_DIR/test_core"
 
 env -u WAYLAND_DISPLAY xvfb-run -a "$BUILD_DIR/test_core"
+if [[ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${WAYLAND_DISPLAY:-wayland-1}" ]]; then
+  timeout 15 env WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}" "$BUILD_DIR/test_core" --wayland-only
+fi
 dbus-run-session -- env -u WAYLAND_DISPLAY xvfb-run -a python3 "$DIR/tests/test_perf_and_desktop.py"
 echo "bridge Version: $("$DIR/build/bridge-client" Version)"
