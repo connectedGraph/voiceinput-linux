@@ -18,7 +18,10 @@ public:
         : instance_(instance), bus_(fcitx::dbus::BusType::Session) {
         bus_.attachEventLoop(&instance_->eventLoop());
         bus_.addObjectVTable("/org/voiceinput/MimoASR1", "org.voiceinput.MimoASR1", *this);
-        if (!bus_.requestName("org.voiceinput.MimoASR1", fcitx::dbus::RequestNameFlag::None))
+        if (!bus_.requestName("org.voiceinput.MimoASR1",
+                              fcitx::Flags<fcitx::dbus::RequestNameFlag>{
+                                  fcitx::dbus::RequestNameFlag::ReplaceExisting,
+                                  fcitx::dbus::RequestNameFlag::AllowReplacement}))
             throw std::runtime_error("MiMo bridge name is already in use");
         for (auto type : {fcitx::EventType::InputContextFocusIn,
                           fcitx::EventType::InputContextFocusOut}) {

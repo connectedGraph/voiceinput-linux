@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MiMo ASR 安装脚本（幂等）
+# MiMo ASR 安装脚本（纯原生 C++20 / GTK3，无需 Node / Electron，幂等）
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_ID="mimo-asr"
@@ -27,36 +27,31 @@ case "${1:-}" in
     ;;
 esac
 
-say "检查依赖"
+say "检查系统依赖"
 missing=()
-for c in parec fcitx5 cc c++ pkg-config; do
+for c in parec fcitx5 cc c++ pkg-config wayland-scanner; do
   command -v "$c" >/dev/null 2>&1 || missing+=("$c")
 done
-if [[ ${#missing[@]} -gt 0 ]] || ! pkg-config --exists gtk+-3.0 gtk-layer-shell-0 Fcitx5Core Fcitx5Utils gio-2.0; then
-  say "安装系统录音、输入法和悬浮层依赖"
+if [[ ${#missing[@]} -gt 0 ]] || \
+   ! pkg-config --exists gtk+-3.0 gtk-layer-shell-0 Fcitx5Core Fcitx5Utils gio-2.0 gio-unix-2.0 libcurl libudev wayland-client || \
+   [[ ! -f /usr/include/nlohmann/json.hpp ]] || \
+   [[ ! -f /usr/share/wayland-protocols/staging/ext-data-control/ext-data-control-v1.xml ]]; then
+  say "安装系统录音、输入法、网络与原生界面依赖"
   sudo apt-get install -y pulseaudio-utils fcitx5 build-essential pkg-config \
-    libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev libgtk-3-dev libgtk-layer-shell-dev
+    libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev \
+    libgtk-3-dev libgtk-layer-shell-dev libcurl4-openssl-dev libudev-dev \
+    libwayland-dev wayland-protocols nlohmann-json3-dev
 fi
 
-say "安装 npm 依赖"
+say "编译原生应用与输入法桥接"
 cd "$DIR"
-if [[ ! -x node_modules/electron/dist/electron ]]; then
-  ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ npm install --registry=https://registry.npmmirror.com
-else
-  say "electron 已存在，跳过"
-fi
-
-say "裁剪 Electron 运行时（只留中英文 locale）"
-bash scripts/trim-runtime.sh
-
-say "编译输入法桥接与 Wayland 悬浮层"
 old_bridge="$(sha256sum build/libmimoasr.so 2>/dev/null | cut -d ' ' -f 1 || true)"
 bash scripts/build-native.sh
 new_bridge="$(sha256sum build/libmimoasr.so | cut -d ' ' -f 1)"
 if [[ "$old_bridge" != "$new_bridge" ]] || ! build/bridge-client Version >/dev/null 2>&1; then
   say "重新加载 fcitx5，让输入桥接立即生效"
   fcitx5 -r -d >build/fcitx-reload.log 2>&1
-  for attempt in {1..40}; do
+  for _ in {1..40}; do
     if build/bridge-client Version >/dev/null 2>&1; then break; fi
     sleep 0.1
   done
@@ -66,31 +61,27 @@ if ! build/bridge-client Version >/dev/null 2>&1; then
   exit 1
 fi
 
-say "生成图标"
-node scripts/gen-icons.js >/dev/null
-
-say "安装启动器"
+say "安装启动器与命令行入口"
 mkdir -p "$HOME/.local/share/applications" "$HOME/.local/bin"
 cat > "$HOME/.local/share/applications/$APP_ID.desktop" <<DESK
 [Desktop Entry]
 Type=Application
 Name=MiMo ASR
-Comment=语音输入助手
-# 直接用 dist 里的 ELF 二进制：.bin/electron 是 #!/usr/bin/env node 脚本，
-# 从桌面启动时 PATH 里没有 nvm 的 node，会静默失败
-Exec="$DIR/node_modules/electron/dist/electron" "$DIR" --no-sandbox
+Comment=语音输入助手（原生高性能版）
+Exec="$DIR/build/mimo-asr"
 Icon=$DIR/assets/icon.png
 Terminal=false
 Categories=Utility;AudioVideo;
 StartupWMClass=MiMo ASR
 DESK
 
-ln -sf "$DIR/bin/mimo-asr.js" "$HOME/.local/bin/mimo-asr"
+ln -sf "$DIR/build/mimo-asr" "$HOME/.local/bin/mimo-asr"
 
 if ! getfacl /dev/input/event3 2>/dev/null | grep -q "user:$USER_NAME:"; then
   warn "全局热键尚未授权，执行：sudo ./install.sh --grant-input"
 fi
 
-say "完成。启动方式："
-echo "  $DIR/node_modules/electron/dist/electron $DIR --no-sandbox"
-echo "  或从应用菜单打开 MiMo ASR"
+say "完成。二进制：$DIR/build/mimo-asr"
+ls -lh "$(readlink -f "$DIR/build/mimo-asr")"
+echo "  启动：mimo-asr（或从应用菜单打开 MiMo ASR）"
+echo "  后台：mimo-asr --hidden"
